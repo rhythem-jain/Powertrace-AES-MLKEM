@@ -1,0 +1,470 @@
+\documentclass[9pt,conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\emergencystretch=2em
+\newcommand{\fn}[1]{\texttt{#1}}
+\lstset{
+  basicstyle=\ttfamily\fontsize{6.5}{7.6}\selectfont,
+  numbers=none, frame=single, framesep=2pt, xleftmargin=0pt, xrightmargin=0pt,
+  breaklines=true, breakindent=0pt, captionpos=b, belowcaptionskip=2pt, columns=fixed, basewidth=0.5em, language=Python,
+  keywordstyle=\color{blue!60!black}, commentstyle=\color{green!40!black}
+}
+
+\begin{document}
+
+\title{Chained Correlation Power Analysis of the Kyber (ML-KEM)\\
+Pointwise Multiplication on a CW305 FPGA Target}
+
+\author{
+\IEEEauthorblockN{Rhythem Jain, Siddharth Vishwakarma, and Shaswat Singh}
+\IEEEauthorblockA{\textit{Team Imperial X}\\
+Department of Mechatronics Engineering\\
+Jabalpur Engineering College (JEC), Jabalpur, Madhya Pradesh, India}
+}
+
+\maketitle
+
+\begin{abstract}
+We present a complete key-recovery attack on a published side-channel
+dataset that captures the pointwise multiplication (PWM) step of Kyber
+(ML-KEM) decryption, $s^{T}\!\cdot u$, executed on a ChipWhisperer CW305
+FPGA target. The dataset supplies $30{,}001$ traces of $1500$ samples
+together with the $256$ known ciphertext coefficients $u$ of each
+execution, and withholds the $256$-coefficient secret polynomial $s^{T}$,
+disclosing only its first two coefficients as a hint. We first recover
+the timing geometry of the traces (one coefficient pair per clock cycle,
+four samples per cycle) by correlating the Hamming weight of every known
+input coefficient with every sample. We then identify three internal
+registers of the Montgomery-based PWM circuit whose Hamming
+\emph{distance} between consecutive clock cycles is visible in the power
+trace, and mount a chained correlation power analysis (CPA) in which each
+coefficient is recovered using its predecessor as a known reference
+state, starting from the two hint coefficients. All $256$ coefficients are
+recovered, with correlation peaks about $2$--$6\times$ above the
+analytical noise floor, and every key is confirmed by at least two
+independent leakage models. One structural ambiguity inherent to the
+dataset (odd coefficients are only observable multiplied by a public
+twiddle factor) is identified and reported explicitly. Complete,
+executable source code accompanies this report.
+\end{abstract}
+
+\begin{IEEEkeywords}
+side-channel analysis, correlation power analysis, Kyber, ML-KEM,
+post-quantum cryptography, CW305, Montgomery multiplication
+\end{IEEEkeywords}
+
+\section{Introduction}
+Post-quantum key encapsulation mechanisms such as CRYSTALS-Kyber
+(standardized as ML-KEM) are being deployed in hardware, where physical
+side channels (power, electromagnetic emission, timing) remain a
+practical threat even though the underlying lattice problem is believed
+to be quantum-resistant~\cite{bos2018crystals}. Decryption computes an
+inner product $s^{T}\!\cdot u$ of the secret polynomial vector $s$ and the
+decoded ciphertext vector $u$ in the Number-Theoretic-Transform (NTT)
+domain, which reduces to pointwise multiplications (PWM) of
+$256$-coefficient polynomials. The PWM datapath is reused for every
+polynomial and coefficient, which makes it a natural target for
+correlation power analysis: one sub-circuit, attacked coefficient by
+coefficient, exposes the whole secret~\cite{mandal2024kid}.
+
+This report documents our solution to the IIT Kanpur Hardware Security
+Challenge: given $30{,}001$ CW305 power traces of a single PWM term
+$s^{T}\!\cdot u$ and the $256$ known $u$-coefficients of every execution,
+recover all $256$ coefficients of the withheld secret polynomial
+$s^{T}$, using the disclosed hint that the first two coefficients are
+$838$ and $2478$.
+
+\section{Dataset Description}
+The challenge package contains two CSV files whose rows correspond to the
+same execution instances:
+\begin{itemize}
+\item \fn{polynomials\_\allowbreak U.csv}: $256$ integer columns, the known
+  ciphertext coefficients $u\in\mathbb{Z}_q$, $q=3329$, in NTT domain.
+\item \fn{cw305\_\allowbreak traces\_\allowbreak ML\_\allowbreak KEM\_\allowbreak PWM.csv}: $1500$
+  floating-point columns, the power trace of each execution.
+\end{itemize}
+The Montgomery radix of the hardware is $R=2^{12}\bmod q$ and the PWM
+routine of the challenge specification processes two coefficients per
+iteration:
+\begin{equation}\label{eq:pwm}
+\begin{aligned}
+k_0 &= (A_i+A_{i+1})\bmod q, \\
+k_1 &= (B_i+B_{i+1})\bmod q, \\
+m_0 &= \mathrm{Mont}(A_i,B_i),\\
+m_1 &= \mathrm{Mont}(A_{i+1},B_{i+1}), \\
+k_2 &= (m_0+m_1)\bmod q, \\
+m_2 &= \mathrm{Mont}(k_0,k_1), \\
+m_3 &= \mathrm{Mont}(m_1,\omega_{i/2}), \\
+\mathrm{OUT}_i &= (m_0+m_3)\bmod q, \\
+\mathrm{OUT}_{i+1} &= (m_2-k_2)\bmod q,
+\end{aligned}
+\end{equation}
+with $\mathrm{Mont}(a,b)=a\,b\,R^{-1}\bmod q$ and $\omega$ the public
+twiddle table of the Kyber reference implementation ($\zeta=17$). One of
+the operand polynomials is the known $u$, the other is the secret
+$s^{T}$; since $\mathrm{Mont}$ is symmetric, which is which does not
+matter for the attack.
+
+\textbf{Parsing anomaly.} The first line of each CSV is not a header but
+a data row whose cells carry de-duplicated-column-name suffixes (for
+example \fn{1649.1} in place of $1649$), apparently an artifact of a
+\fn{pandas} export. Reading with \fn{header=None} either fails or
+silently turns row~$0$ into floats. Our loader (\S\ref{sec:impl}) strips
+the \fn{.n} suffix so that all $N=30{,}001$ executions are used, giving a
+$30{,}001\times256$ integer matrix $U$ and a $30{,}001\times1500$ float
+matrix $T$.
+
+\section{Attack Overview}
+We assume a standard CPA adversary: the algorithm is public, the input
+$u$ is known for every trace, and nothing beyond the released traces is
+available. The attack has four stages:
+\begin{enumerate}
+\item \emph{Timing recovery:} find which samples depend on which
+  coefficient index (\S\ref{sec:timing}).
+\item \emph{Leakage-model search:} find which internal register leaks,
+  using the two known hint coefficients as ground truth
+  (\S\ref{sec:model}).
+\item \emph{Chained CPA:} the leaking registers show their Hamming
+  \emph{distance} to the previous clock cycle, so each coefficient can
+  only be tested once its predecessor is known. We therefore recover
+  the $256$ coefficients sequentially, starting from the hint
+  (\S\ref{sec:odd}--\ref{sec:alg}).
+\item \emph{Cross-validation:} every recovered key is re-scored against
+  independent registers and the vector is checked for structure
+  (\S\ref{sec:periodicity}).
+\end{enumerate}
+
+\section{Methodology}
+
+\subsection{Timing recovery}\label{sec:timing}
+For every known column $u_j$ we computed the Pearson correlation between
+$\mathrm{HW}(u_j)$ and each of the $1500$ samples over all traces.
+Fig.~\ref{fig:geometry}(b) shows the result for the first $48$ columns:
+a diagonal band shows that coefficients are loaded on a fixed linear
+schedule of $2$ samples per coefficient, i.e.\ \emph{one coefficient pair
+per clock cycle}, with $4$ samples per cycle (the sample variance is
+periodic with period $4$, Fig.~\ref{fig:geometry}(a)). A slope search over
+$2$--$8$ samples per coefficient selected the lowest value, $2$; the later
+observation that every chained peak advances by exactly $4$ samples per
+pair confirms it.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig_geometry.pdf}
+\caption{(a) Mean trace: one clock cycle spans 4 samples. (b)
+$|\rho(\mathrm{HW}(u_j),\text{trace})|$ for the first 48 coefficients;
+the diagonal shows a loading schedule of 2 samples per coefficient.}
+\label{fig:geometry}
+\end{figure}
+
+\subsection{Leakage-model identification}\label{sec:model}
+Key-dependent registers become visible after a fixed pipeline latency
+(samples $\approx570$--$600$ for pair $p=0$). Using the hint pair
+($s_0{=}838$, $s_1{=}2478$) as ground truth we tested register values
+built from Eq.~(\ref{eq:pwm}): $m_0$, the raw product, both Montgomery
+reduction conventions, $\mathrm{OUT}_0$, $k_2$ and $m_3$, each with an
+exhaustive $3329$-guess CPA.
+
+At pair $0$ the registers start from a constant state, so an absolute
+Hamming-weight model is applicable, but it is not decisive. For $m_3$ the
+hint $2478$ reaches $\rho=0.064$ and ranks \emph{second} among $3329$
+guesses, behind $1239=2478/2\bmod q$ ($\rho=0.070$); for $m_0$ the hint
+reaches only $\rho=0.030$. Fig.~\ref{fig:alias} shows why: the
+Hamming weights of modular values that differ by a factor $\pm2^{k}$ are
+partially correlated, so several such aliases score as high as, or higher
+than, the true value. For pairs $p\ge1$ the absolute-weight models fall
+to noise level, whereas a Hamming-\emph{distance} model against the
+previous pair's value gives clean, unique peaks (e.g.\ $\rho=0.093$ for
+$s_3$). This motivates (i) distance models and (ii) anchoring the chain
+on the \emph{published} hint rather than on pair $0$ alone.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig_alias.pdf}
+\caption{Pair $0$, plain Hamming-weight model of $m_0$ for the hint key:
+$|\rho|$ at samples 569--571 when the true register value $\hat v$ is
+replaced by $\pm2^{k}\hat v \bmod q$. The true value ($k{=}0$) is not the
+maximum, so plain Hamming-weight CPA cannot identify the key; the dotted
+line is the noise floor.}
+\label{fig:alias}
+\end{figure}
+
+\subsection{Correlation engine}
+All sweeps use the Pearson CPA distinguisher~\cite{brier2004correlation}.
+For a hypothesis $h_g$ parameterised by the key guess $g$,
+\begin{equation}
+\rho(g,\tau)=\frac{\sum_{n}\big(h_g^{(n)}-\bar h_g\big)\big(T^{(n)}_\tau-\bar T_\tau\big)}
+{\sqrt{\sum_n\big(h_g^{(n)}-\bar h_g\big)^2}\;\sqrt{\sum_n\big(T^{(n)}_\tau-\bar T_\tau\big)^2}},
+\end{equation}
+where $h_g^{(n)}=\mathrm{HW}\big(v_g(u^{(n)})\oplus\mathrm{prev}^{(n)}\big)$,
+$v_g$ is the register value implied by guess $g$ and $\mathrm{prev}$ the
+(known) value of the same register in the previous iteration. We score
+each guess by $\max_\tau|\rho(g,\tau)|$ over a window of $14$ samples
+$[c-6,\,c+8)$ around the expected sample $c$. Under the null hypothesis
+$\rho\sim\mathcal{N}(0,1/N)$, so $\sigma=0.0058$; the expected maximum
+over the $\approx\!4.6\times10^{4}$ tests of one sweep is $\approx4.4\sigma
+\approx0.026$, which we use as the noise floor. In every model
+$v_g(u)=(c_g\,u)\bmod q$ for a guess-dependent constant $c_g$, so a
+$q\times q$ multiplication table is precomputed once and a full sweep
+reduces to a table gather, a popcount lookup and a matrix product
+($\approx1$~s per sweep, \S\ref{sec:impl}).
+
+\subsection{Odd coefficients}\label{sec:odd}
+By Eq.~(\ref{eq:pwm}), $m_3=u_{2p+1}\,s_{2p+1}\,R^{-1}\,\omega_p\bmod q$.
+Empirically, the register whose transitions leak holds the \emph{negated}
+value $-m_3\bmod q$, observed at sample $c=597+4p$. With
+$v_g=-(u_{2p+1}\,g\,R^{-1}\,\omega_p)\bmod q$ and $\hat v_{p-1}$ the same
+expression for the already recovered key of pair $p-1$,
+\begin{equation}
+\hat s_{2p+1}=\arg\max_{g\in\mathbb{Z}_q}\ \max_{\tau}\Big|\rho\Big(
+\mathrm{HW}\big(v_g\oplus \hat v_{p-1}\big),\,\tau\Big)\Big|.
+\end{equation}
+The twiddle follows the Kyber reference basemul,
+$\omega_p=(-1)^{p\bmod2}\,17^{\,1+2\,\mathrm{brv}_6(\lfloor p/2\rfloor)}
+\bmod q$ with $\mathrm{brv}_6$ the 6-bit bit reversal. Over the $127$
+chained steps the median correlation is $0.066$ (min $0.051$,
+Table~\ref{tab:stats}), and the best guess beats the runner-up by a median
+factor $1.82$ (min $1.27$). In $23$ of the $127$ steps the margin is below
+$1.6$ because the runner-up is a power-of-two alias; these keys are
+nevertheless confirmed independently by the OUT register
+(\S\ref{sec:even}), whose value $m_0+m_3$ is only predicted correctly if
+the odd key is right.
+
+\subsection{Even coefficients}\label{sec:even}
+Two registers leak the even key $s_{2p}$ through their Hamming distance to
+the previous pair: $m_0=\mathrm{Mont}(u_{2p},s_{2p})$ at sample
+$569+4p$ (median $\rho=0.142$) and $\mathrm{OUT}_{2p}=(m_0+m_3)\bmod q$ at
+sample $609+4p$ (median $\rho=0.098$), where $m_3$ is computed from the
+already recovered odd key. A guess is scored by the sum of the two
+correlations and accepted only if at least one register gives a unique
+peak ($\rho_{m_0}>0.06$ or $\rho_{\mathrm{OUT}}>0.05$). At every
+$32$nd pair ($p\equiv31 \bmod 32$: $31,63,95,127$) the $m_0$ correlation
+collapses to $\approx0.01$ (Fig.~\ref{fig:allpairs}) while the OUT
+register stays at $0.08$--$0.12$; the decision at these pairs therefore
+rests on the OUT register alone. We did not investigate the cause (a
+recurring address or pipeline boundary is plausible).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig_peaks.pdf}
+\caption{$|\rho|$ versus sample for the correct key (coloured) and the
+envelope of all $3328$ wrong guesses (grey) at pair $p=10$. (a) Odd
+coefficient $s_{21}$, Hamming distance of $-m_3$. (b) Even coefficient
+$s_{20}$, Hamming distance of $m_0$.}
+\label{fig:peaks}
+\end{figure}
+
+\subsection{Chained recovery}\label{sec:alg}
+Algorithm~\ref{alg:chain} summarises the procedure. The odd and even
+chains are seeded by the two hint coefficients and run one after the
+other, since the even chain uses the odd keys. Each step is a sweep of
+$3329$ guesses over $N$ traces and $14$ samples.
+
+\begin{algorithm}[t]
+\caption{Chained CPA recovery of $s^T$}
+\label{alg:chain}
+\begin{algorithmic}[1]
+\REQUIRE $U$, $T$, hints $s_0,s_1$
+\ENSURE $\hat s\in\mathbb{Z}_q^{256}$
+\STATE $\hat s_0\leftarrow s_0$; $\hat s_1\leftarrow s_1$
+\FOR{$p=1$ to $127$}
+  \STATE $v_{\mathrm{prev}}\leftarrow -(u_{2p-1}\hat s_{2p-1}R^{-1}\omega_{p-1})\bmod q$
+  \FOR{$g=0$ to $q-1$}
+    \STATE $v_g\leftarrow -(u_{2p+1}\,g\,R^{-1}\omega_{p})\bmod q$
+    \STATE $\rho_g\leftarrow \max_\tau|\mathrm{corr}(\mathrm{HW}(v_g\oplus v_{\mathrm{prev}}),T_{:,\tau})|$
+  \ENDFOR
+  \STATE $\hat s_{2p+1}\leftarrow \arg\max_g \rho_g$
+\ENDFOR
+\FOR{$p=1$ to $127$}
+  \STATE sweep $g$ on the $m_0$ and $\mathrm{OUT}_{2p}$ registers
+  \STATE $\hat s_{2p}\leftarrow \arg\max_g(\rho^{m_0}_g+\rho^{\mathrm{OUT}}_g)$
+\ENDFOR
+\RETURN $(\hat s_0,\dots,\hat s_{255})$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Residual ambiguity and periodicity}\label{sec:periodicity}
+The recovered even coefficients are exactly periodic: $\hat s_{2p}=
+\hat s_{2(p+64)}$ for all $64$ values of $p$ (we checked this on the raw
+output before using it anywhere). The recovered odd coefficients satisfy
+$\hat s_{2(p+64)+1}=2419\cdot\hat s_{2p+1}\bmod q$ for every $p$ with one
+constant, $2419=289^{-1}\bmod q$ and $289=17^{2}=\zeta^{2}$, which is
+exactly the ratio $\omega_{p+64}/\omega_{p}$ of the Kyber table. Since the
+odd model only constrains the product $s_{2p+1}\,\omega_p$, this says that
+\emph{the product repeats with period $64$ pairs}. There are two readings:
+\begin{itemize}
+\item \textbf{H1:} both the secret memory and the twiddle ROM repeat after $64$
+  pairs (e.g.\ a $6$-bit address counter); then $s_{i+128}=s_i$.
+\item \textbf{H2:} the hardware uses the full Kyber table and the odd secret
+  coefficients of the upper half are rescaled copies of the lower half.
+\end{itemize}
+H1 explains both parities with one mechanism, H2 requires an unmotivated
+relation between the secret and the table. We therefore adopt H1 as our
+primary answer and report H2 (which differs at $64$ odd indices) as the
+alternate. The released traces cannot discriminate between them, because
+no leakage point involves $s_{\mathrm{odd}}$ without $\omega$ (we
+scanned $m_1$, $k_2$, $m_2$ and $\mathrm{OUT}_{2p+1}$ and found none).
+
+\section{Implementation}\label{sec:impl}
+The code is a small Python package, \fn{pwm\_sca}, built on NumPy and
+pandas without GPU dependency:
+\begin{itemize}
+\item \fn{kyber.py}: constants $q,R,R^{-1}$, the function $\omega_p$ and
+  the hint.
+\item \fn{data.py}: CSV loader that repairs the first row and caches the
+  matrices as \fn{.npy}.
+\item \fn{cpa.py}: class \fn{Engine} with the $q\times q$ modular
+  multiplication table and a batched \fn{scan()} (Listing~\ref{lst:scan}).
+\item \fn{attack.py}: class \fn{Attack} with hint validation, one step
+  of the odd and even chains, a checkpointed driver and an independent
+  \fn{verify()} that re-scores every recovered key.
+\item \fn{run\_attack.py}: command-line driver.
+\item \fn{make\_figures.py}: regenerates every figure of this report.
+\end{itemize}
+
+\begin{lstlisting}[float=t,caption={CPA kernel from \fn{cpa.py}: one call scores a batch of key guesses against a sample window for all traces.},label={lst:scan}]
+def scan(self, col, consts, prev, lo, hi):
+  u = self.U[:, col]
+  tt, nn = self.t[:, lo:hi], self.tn[lo:hi]
+  best = np.zeros(Q, np.float32)
+  for g0 in range(0, Q, self.batch):
+    cs = consts[g0:g0+self.batch]
+    V = self.tab[cs[:, None], u[None, :]]
+    H = POP12[V ^ prev[None, :]].astype(np.float32)
+    H -= H.mean(1, keepdims=True)
+    hn = np.sqrt((H * H).sum(1))
+    C = (H @ tt) / (hn[:, None]*nn[None, :]+1e-9)
+    best[g0:g0+len(cs)] = np.abs(C).max(1)
+  return best
+\end{lstlisting}
+
+The complete recovery ($254$ chained sweeps of $3329$ guesses $\times$
+$14$ samples $\times$ $30{,}001$ traces) takes about $190$~s on one CPU
+core (Python~3.12, NumPy~2.4, pandas~3.0). The driver checkpoints after
+every step and can be resumed. We re-ran the packaged code from the raw
+CSV files and obtained the identical $256$ coefficients.
+
+\section{Results}\label{sec:results}
+\begin{table}[t]
+\caption{Correlation of the recovered keys at their leakage samples, per
+register (127 pairs each). The noise floor is $0.026$.}
+\label{tab:stats}
+\centering\footnotesize
+\begin{tabular}{lccccc}
+\toprule
+Register & mean & median & min & max & min/floor\\
+\midrule
+odd: HD($-m_3$) & 0.0663 & 0.0664 & 0.0506 & 0.0934 & $1.9\times$ \\
+even: HD($m_0$) & 0.1424 & 0.1422 & 0.1200$^{*}$ & 0.1616 & $4.6\times$ \\
+even: HD(OUT) & 0.0979 & 0.0984 & 0.0777 & 0.1227 & $3.0\times$ \\
+\bottomrule
+\end{tabular}\\[2pt]
+{\scriptsize $^{*}$Excluding $p\in\{31,63,95,127\}$ (see \S\ref{sec:even}).}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.98\linewidth]{figures/fig_all_pairs.pdf}
+\caption{Correlation of the recovered key at every pair for the three
+registers. Dashed lines mark $p=31,63,95,127$, where the $m_0$ register
+alone loses its signal.}
+\label{fig:allpairs}
+\end{figure}
+
+All $256$ coefficients were recovered (Table~\ref{tab:key}); indices $0$
+and $1$ reproduce the hint ($838$, $2478$). Every recovered key scores
+above the noise floor on at least two of the three registers (pair $0$, the hint,
+only marginally on $m_0$), and the
+even keys are confirmed by two independent registers at all pairs except
+the four listed above, where only the OUT register is informative.
+
+\begin{table*}[t]
+\caption{Recovered secret polynomial $s^{T}$, coefficients 0--127 (primary
+hypothesis H1; coefficients 128--255 repeat these values). The full vector
+and the alternate hypothesis H2 for indices 128--255 are in
+\fn{sT\_recovered.csv}.}
+\label{tab:key}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{l*{16}{r}}
+\toprule
+Index & \multicolumn{16}{c}{Coefficients}\\
+\midrule
+0--15 & 838 & 2478 & 2687 & 2760 & 2096 & 2681 & 2354 & 767 & 1632 & 1197 & 3129 & 2440 & 621 & 926 & 2936 & 1751 \\
+16--31 & 1421 & 2116 & 2115 & 3164 & 1476 & 3080 & 2395 & 1200 & 3191 & 3326 & 755 & 1068 & 791 & 2530 & 3070 & 311 \\
+32--47 & 1715 & 2127 & 2306 & 2728 & 2042 & 1107 & 3123 & 1830 & 2539 & 2863 & 427 & 1042 & 198 & 1571 & 1033 & 212 \\
+48--63 & 48 & 1856 & 254 & 1324 & 1023 & 96 & 1131 & 771 & 3149 & 3071 & 2514 & 189 & 1073 & 263 & 1246 & 691 \\
+64--79 & 2452 & 931 & 737 & 1856 & 527 & 459 & 2129 & 1031 & 1274 & 393 & 2978 & 339 & 2399 & 1137 & 1152 & 2313 \\
+80--95 & 1209 & 3270 & 3116 & 1409 & 1614 & 2893 & 2381 & 2694 & 2666 & 3280 & 3227 & 94 & 570 & 2179 & 98 & 542 \\
+96--111 & 1778 & 580 & 1042 & 1046 & 304 & 2389 & 1435 & 211 & 1797 & 3294 & 3018 & 2178 & 2654 & 1236 & 2414 & 1976 \\
+112--127 & 1377 & 2280 & 899 & 2326 & 2183 & 2586 & 3306 & 1784 & 2099 & 3002 & 1237 & 169 & 1855 & 1149 & 2955 & 1412 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Discussion and Limitations}
+\textbf{Residual ambiguity.} As explained in \S\ref{sec:periodicity}, the
+traces determine the odd coefficients of the upper half only up to the
+twiddle-table convention (H1 versus H2). This is a property of the
+dataset, not of the method; resolving it needs a leakage point of
+$s_{\mathrm{odd}}$ without $\omega$ or knowledge of the table size.
+
+\textbf{Anchoring and error propagation.} The chain depends on the
+published hint, because pair $0$ alone is ambiguous (\S\ref{sec:model}).
+An error at pair $p$ would propagate, but would show up as a collapse of
+the next correlation to noise, which never occurred; the independent
+\fn{verify()} pass re-scores all $256$ keys directly against the traces.
+There is no ground truth beyond the two hint coefficients, and the
+acceptance thresholds ($0.06$, $0.05$) were chosen from the observed
+distributions.
+
+\textbf{Trace budget.} With $30{,}001$ traces every step was decisive
+without averaging or profiling; success probability versus trace count
+was not studied and is left as future work. Masking or shuffling of the
+PWM datapath would remove the first-order transition leakage exploited
+here.
+
+\section{Conclusion}
+We recovered the complete $256$-coefficient secret polynomial of the
+ML-KEM PWM dataset with a chained CPA on the Hamming-distance leakage of
+three Montgomery-datapath registers, anchored on the two disclosed
+coefficients and cross-checked with independent registers. The one
+unresolved point, the twiddle-table convention for the upper half of the
+odd coefficients, is reported with both candidate answers. The
+accompanying code reproduces every number in this report from the raw
+CSV files in about three minutes on one CPU core.
+
+\section*{Acknowledgment}
+The ML-KEM CW305 side-channel trace dataset used in this work was
+acquired and prepared at Settlor Lab, Department of Computer Science and
+Engineering, IIT Kanpur, India, with support from the National Quantum
+Mission (NQM) under Grant No.\ DST/CS/2024576.
+
+\begin{thebibliography}{00}
+\bibitem{bos2018crystals} J. Bos \textit{et al.}, ``CRYSTALS-Kyber: A
+CCA-secure module-lattice-based KEM,'' in \textit{2018 IEEE European
+Symposium on Security and Privacy (EuroS\&P)}, 2018, pp. 353--367.
+\bibitem{mandal2024kid} S. Mandal and D. Basu Roy, ``KiD: A hardware
+design framework targeting unified NTT multiplication for
+CRYSTALS-Kyber and CRYSTALS-Dilithium on FPGA,'' in \textit{2024 37th
+Int. Conf. on VLSI Design and 2024 23rd Int. Conf. on Embedded Systems
+(VLSID)}, IEEE, 2024, pp. 455--460.
+\bibitem{brier2004correlation} E. Brier, C. Clavier, and F. Olivier,
+``Correlation power analysis with a leakage model,'' in
+\textit{Cryptographic Hardware and Embedded Systems (CHES 2004)},
+LNCS vol. 3156, Springer, 2004, pp. 16--29.
+\end{thebibliography}
+
+\end{document}

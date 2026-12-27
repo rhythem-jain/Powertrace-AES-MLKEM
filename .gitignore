@@ -1,0 +1,10 @@
+# challenge datasets and caches (do not commit)
+*.csv
+!**/results/*.csv
+*.npy
+__pycache__/
+run*/
+# LaTeX build files
+*.aux
+*.log
+*.out

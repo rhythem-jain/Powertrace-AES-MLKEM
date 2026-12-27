@@ -1,0 +1,26 @@
+Reference table used: SHIFTROWS
+Traces used: 100000
+
+Recovered FAKE round-10 key: 91dec068e3face4599ce38f420863a30
+First tested checkpoint with all 16 ranks = 1: 2000
+
+Per-byte peak details:
+  byte  0: key=0x91 sample=49 corr=-0.1320
+  byte  1: key=0xde sample=49 corr=-0.1354
+  byte  2: key=0xc0 sample=49 corr=-0.1450
+  byte  3: key=0x68 sample=49 corr=-0.1315
+  byte  4: key=0xe3 sample=49 corr=-0.1196
+  byte  5: key=0xfa sample=50 corr=-0.1293
+  byte  6: key=0xce sample=49 corr=-0.1260
+  byte  7: key=0x45 sample=49 corr=-0.1284
+  byte  8: key=0x99 sample=49 corr=-0.1246
+  byte  9: key=0xce sample=49 corr=-0.1383
+  byte 10: key=0x38 sample=49 corr=-0.1315
+  byte 11: key=0xf4 sample=49 corr=-0.1408
+  byte 12: key=0x20 sample=49 corr=-0.1329
+  byte 13: key=0x86 sample=49 corr=-0.1221
+  byte 14: key=0x3a sample=49 corr=-0.1187
+  byte 15: key=0x30 sample=50 corr=-0.1781
+
+--- BONUS (exploratory) ---
+No confident secondary peak found automatically. Inspect correlation_grid.png manually.

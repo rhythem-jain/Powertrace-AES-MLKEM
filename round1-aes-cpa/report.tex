@@ -1,0 +1,161 @@
+\documentclass[conference,9pt]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{cite}
+
+\begin{document}
+
+\title{Correlation Power Analysis of an AES-128 Implementation\\with a Fake-Key Final-Round Countermeasure}
+
+% Edit the author block to list every team member.
+\author{\IEEEauthorblockN{Rhythem Jain}
+\IEEEauthorblockA{Team: Imperial X\\ Department of Mechatronics Engineering\\
+Jabalpur Engineering College, Jabalpur, India}}
+
+\maketitle
+
+\begin{abstract}
+Hardware that implements a cipher can leak its secret key through power consumption. This report studies a hardware AES-128 design whose final round is protected by a decoy: round 10 is computed with a fake key, and a lookup table corrects the result so that the device still outputs standard ciphertexts. We attack the device with correlation power analysis (CPA) on 100{,}000 power traces of 200 samples each. A Hamming-distance model on the final-round state register recovers all sixteen bytes of a round-10 key, with correlation magnitudes between 0.12 and 0.18 against a noise level of about 0.0126. All 16 key bytes first reach rank 1 at the 2{,}000-trace checkpoint. Following the problem statement, we identify this key as the fake key. We then test five approaches for finding the real key in the same data, and none succeeds. We explain why a joint two-round search is out of reach on our hardware and give a measured cost estimate.
+\end{abstract}
+
+\begin{IEEEkeywords}
+side-channel analysis, correlation power analysis, AES-128, Hamming distance, countermeasure
+\end{IEEEkeywords}
+
+\section{Introduction}
+Side-channel attacks recover secrets from physical measurements instead of attacking the cipher mathematically. Kocher et al.\ showed that the power drawn by a device depends on the data it processes \cite{kocher}, and Brier et al.\ introduced correlation power analysis, which tests key guesses by correlating a predicted leakage value with the measured power \cite{brier}. CPA is a standard tool against unprotected AES hardware \cite{mop}.
+
+The device studied here adds a countermeasure aimed at this exact attack. The task has two parts: recover the key that a standard last-round CPA converges on, and, as a bonus, recover the real AES key. This report describes our attack, the checks we used to trust it, our results, and what we learned when the bonus part did not yield.
+
+\section{Target and Data}
+\subsection{Countermeasure}
+The design in the task description is an iterative AES-128 core. A single 128-bit state register is updated each clock cycle, and the round keys are stored in an array. In the protected version, the register that normally holds the round-10 key holds a fake key instead. The result of the final AddRoundKey is passed through a small precomputed lookup table that cancels the fake key, so the output ciphertext is still the standard AES ciphertext under the real key. The intended effect is that a CPA attack on the last round converges on a key the device never effectively applies.
+
+\subsection{Dataset}
+The dataset is one CSV file with 100{,}000 rows. Each row has a 128-bit ciphertext as 32 hexadecimal characters followed by 200 floating-point power samples. No plaintext is provided, so only attacks that work backwards from the ciphertext are possible. We loaded the file as a ciphertext matrix $C\in\{0,\dots,255\}^{N\times16}$ and a trace matrix $P\in\mathbb{R}^{N\times200}$ with $N=100{,}000$.
+
+\section{Methodology}
+\subsection{Leakage model}
+In an iterative core the state register is overwritten in the last round, replacing the round-9 state with the ciphertext. The dynamic power in that cycle depends on how many register bits flip, which is the Hamming distance between the old and new contents. The final round has no MixColumns, so a guess $k$ for one round-key byte gives a prediction for one byte of the old state. For ciphertext byte index $i$ the hypothesis is
+\begin{equation}
+H_i(k)=\mathrm{HW}\!\left(\mathrm{InvSBox}\!\left[C_i\oplus k\right]\oplus C_{r(i)}\right),
+\label{eq:hd}
+\end{equation}
+where $\mathrm{HW}$ is the Hamming weight and $r$ is a fixed byte permutation derived from ShiftRows. For every byte $i$ and every guess $k\in\{0,\dots,255\}$, $H_i(k)$ is a vector of length $N$.
+
+\subsection{Correlation}
+For each byte we compute the Pearson correlation between every hypothesis vector and every sample column,
+\begin{equation}
+\rho_i(k,s)=\mathrm{corr}\big(H_i(k),\,P_{\cdot,s}\big),
+\end{equation}
+giving a $256\times200$ matrix. The key byte and leak sample are taken from the entry with the largest magnitude. To make this fast we z-score the rows of the hypothesis matrix and the columns of the trace matrix, so that $\rho_i=\tilde H_i\tilde P/N$ is a single matrix product. A full 16-byte attack on all 100{,}000 traces runs on a single CPU core.
+
+\subsection{Choice of the permutation $r$}
+Two byte permutations are plausible for $r$: the forward ShiftRows permutation and the InvShiftRows permutation. Which one fits depends on how the register is wired, which the task description does not state. In a synthetic test (below) the wrong choice recovered only 8 of 16 bytes, namely those whose byte position is a fixed point or part of a 2-cycle of the permutation. We therefore select $r$ from the data. The attack is run with both permutations on the first 8{,}000 traces, and we keep the permutation for which more of the 16 bytes agree on one leak sample, using the summed correlation of those bytes as a tie-break. On the real data, 14 bytes agreed under the forward permutation and 7 under the inverse one, so the forward permutation was used.
+
+\subsection{Number of traces needed}
+For each byte, the leak sample and the winning key are fixed from the full data set. We then recompute the 256 correlations at that sample using only the first $n$ traces, for checkpoints $n$ from 100 up to 100{,}000, and record the rank of the winning key. The reported value is the first tested checkpoint at which all 16 ranks equal 1. Checkpoints are spaced 100 apart up to 1{,}000, 1{,}000 apart up to 10{,}000, and 5{,}000 apart afterwards, so this number is not a proven absolute minimum.
+
+\subsection{Validation on synthetic data}
+We have no real key to check against, so we validated the code on synthetic traces first. We wrote a reference AES-128 and checked it against the FIPS-197 test vector \cite{fips}. We then generated 4{,}000 traces with a Hamming-distance leak at one sample plus Gaussian noise, using a known key. The inverse permutation recovered 8 of 16 bytes and the forward permutation recovered all 16, which is the observation behind Section III-C. A second synthetic set of 6{,}000 traces contained two planted leaks at different samples. The attack recovered both planted keys, and our key-schedule inversion recovered the corresponding master key. This test checks the implementation of the search and the inversion. It does not show that the real device has such a second leak, because the planted signals were built from the attack formula itself.
+
+\section{Results}
+\subsection{Recovered key}
+The attack converges on the round-10 key
+\begin{center}
+\texttt{91dec068e3face4599ce38f420863a30}.
+\end{center}
+Table~\ref{tab:bytes} lists the leak sample and correlation of every byte. All 16 bytes peak at sample 49 or 50, and every peak has negative sign. The correlation magnitudes are 0.12 to 0.18. For $N=100{,}000$ the noise level of a single correlation is roughly $4/\sqrt{N}\approx0.0126$, so the peaks are about ten times the noise. We refer to this key as the fake key, following the problem statement. We did not verify this independently, because the real key is unknown to us.
+
+\begin{table*}[t]
+\centering
+\caption{Recovered round-10 key bytes, leak sample and correlation at the peak.}
+\label{tab:bytes}
+\footnotesize
+\begin{tabular}{@{}cccrcccrcccrcccr@{}}
+\toprule
+B & Key & S & $\rho$ & B & Key & S & $\rho$ & B & Key & S & $\rho$ & B & Key & S & $\rho$\\
+\midrule
+0 & 91 & 49 & $-0.132$ & 4 & e3 & 49 & $-0.120$ & 8 & 99 & 49 & $-0.125$ & 12 & 20 & 49 & $-0.133$\\
+1 & de & 49 & $-0.135$ & 5 & fa & 50 & $-0.129$ & 9 & ce & 49 & $-0.138$ & 13 & 86 & 49 & $-0.122$\\
+2 & c0 & 49 & $-0.145$ & 6 & ce & 49 & $-0.126$ & 10 & 38 & 49 & $-0.132$ & 14 & 3a & 49 & $-0.119$\\
+3 & 68 & 49 & $-0.132$ & 7 & 45 & 49 & $-0.128$ & 11 & f4 & 49 & $-0.141$ & 15 & 30 & 50 & $-0.178$\\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+\raggedright\footnotesize B: byte index, Key: key byte in hex, S: sample index, $\rho$: Pearson correlation.
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{correlation_grid.png}
+\caption{Correlation against sample index for each of the 16 key bytes. Gray curves are the 256 key guesses, and the red curve is the winning guess. Each byte shows one sharp negative peak at sample 49 or 50, followed by a smaller positive lobe and decaying oscillation.}
+\label{fig:grid}
+\end{figure*}
+
+\subsection{Correlation traces}
+Fig.~\ref{fig:grid} shows the correlation curves. In every panel the winning guess stands clear of the other 255 guesses at one position only. After the negative peak there is a positive lobe near sample 55 and smaller lobes up to about sample 61, which look like ringing of the measurement path after a single switching event. This matters for the bonus analysis below.
+
+\subsection{Traces needed}
+Fig.~\ref{fig:rank} shows the rank of the winning key against the number of traces. All 16 ranks equal 1 at the 2{,}000-trace checkpoint and remain at 1 in every later checkpoint. We therefore report 2{,}000 as the first tested checkpoint at which all 16 candidates are ranked first, not as a proven minimum: counts between 1{,}000 and 2{,}000 were not tested.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\columnwidth]{traces_needed.png}
+\caption{Rank of the recovered key byte against the number of traces, for all 16 bytes (log scale, rank 1 is correct).}
+\label{fig:rank}
+\end{figure}
+
+\section{Bonus: Looking for the Real Key}
+The task states that the countermeasure protects only the final round, so the real key may leave a trace somewhere. We tried five approaches on the full data set.
+
+\begin{enumerate}
+\item \emph{Second-best guess at the peak sample.} At samples 49 and 50 the runner-up guess for every byte has $|\rho|$ between about 0.01 and 0.04, which is noise, against 0.12 to 0.18 for the winner.
+\item \emph{Second peak away from the main one.} Excluding $\pm5$ samples around the main peak, the next-highest peak decodes to the same key as the main peak for the large majority of bytes. It is the oscillation tail of Fig.~\ref{fig:grid}, not a separate event. Our first version of the script printed a master key derived from this and we discarded it. The script now reports when the secondary key equals the primary key.
+\item \emph{Whole-window scan with both permutations.} Excluding samples 40--60, the strongest remaining peak is again the same key at sample 61, and everything else has $|\rho|<0.016$ with no agreement between bytes. The inverse permutation gives the same key for about half the bytes and noise for the rest, as expected from Section III-C.
+\item \emph{Register carry-over between traces.} We replaced $C_{r(i)}$ in \eqref{eq:hd} by the same byte of the previous trace's ciphertext, which would model a register that is not reset between encryptions. All correlations were about 0.013 with no common sample, so this is ruled out.
+\item \emph{Window sums.} Summing the power over several windows and correlating the sum with the hypotheses gave noise for windows outside samples 40--61 and a diluted version of the same key for windows overlapping them.
+\end{enumerate}
+
+None of these shows a second key. This is consistent with the correction table removing the real key from every signal that varies from trace to trace: the table contents are fixed for the device, and the only values that change with the data are the fake-key intermediate and the public ciphertext.
+
+\subsection{Earlier rounds}
+Fig.~\ref{fig:grid} only reflects the last round, but the raw traces contain more structure. The standard deviation of the power across traces is about 0.002 for samples 0--4 and 62--199, and rises to 0.003--0.008 over roughly samples 5--55 with a very regular period of four samples, about ten periods in total. This is consistent with one burst of activity per AES round, which would put earlier rounds inside the capture, though we have not proven that.
+
+If the earlier rounds are visible, recovering their keys without plaintext requires going back through round 10 and round 9. Since the real round-10 key is unknown, the natural attack guesses a full round-10 MixColumn column (4 bytes, $2^{32}$ values) together with the matching round-9 column. We measured one simplified inner iteration on the real data, which derives four bytes of the pre-round-10 state from a column guess and correlates a hypothesis with 41 candidate samples. It took 36.4\,ms on one CPU core. Table~\ref{tab:cost} extrapolates this. The measured step omits the round-9 inner loop, so these are lower bounds.
+
+\begin{table}[t]
+\centering
+\caption{Estimated cost of the joint search on one CPU core.}
+\label{tab:cost}
+\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Scope & Iterations & Time\\
+\midrule
+Round-10 column only & $2^{32}$ & $\approx1{,}800$ days\\
+Round-10 and round-9 column & $2^{64}$ & $\approx2\times10^{10}$ years\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We did not run this search. Cheaper decompositions of the two-round attack may exist, and we did not identify one. We therefore report the real key as not recovered.
+
+\section{Discussion and Limitations}
+On this data set the attack on the final round succeeds with a modest number of traces, so the decoy key alone does not stop CPA. The countermeasure does prevent the real key from appearing in the same analysis, at least with the first-order methods we used.
+
+Several limits apply. We call the recovered key the fake key because the problem statement says the attack converges on it, but we cannot check this without the real key. The explanation that the correction table hides the real key is our interpretation of the circuit diagram and our null results, and we did not test it directly. The reading of the 4-sample variance pattern as one burst per round is a hypothesis. The cost figures come from a simplified benchmark on one core and would be much smaller with a GPU or FPGA implementation.
+
+\section{Conclusion}
+We recovered a 16-byte round-10 key from the power traces of a protected AES-128 core using CPA with a Hamming-distance model, and all 16 bytes were ranked first from the 2{,}000-trace checkpoint onward. This is the fake round-10 key; the actual AES master key was not recovered. The correct byte permutation in the model had to be chosen from the data, and we checked the whole pipeline on synthetic traces with a known key. Five attempts to find the real key in the same traces found nothing, and a joint two-round search is far too expensive for our hardware. Future work is a GPU implementation of that search or a more efficient decomposition of it.
+
+\begin{thebibliography}{1}
+\bibitem{kocher} P. Kocher, J. Jaffe, and B. Jun, ``Differential power analysis,'' in \emph{Advances in Cryptology -- CRYPTO '99}, 1999, pp.~388--397.
+\bibitem{brier} E. Brier, C. Clavier, and F. Olivier, ``Correlation power analysis with a leakage model,'' in \emph{CHES 2004}, 2004, pp.~16--29.
+\bibitem{mop} S. Mangard, E. Oswald, and T. Popp, \emph{Power Analysis Attacks: Revealing the Secrets of Smart Cards}. Springer, 2007.
+\bibitem{fips} National Institute of Standards and Technology, ``Advanced Encryption Standard (AES),'' FIPS PUB 197, 2001.
+\end{thebibliography}
+
+\end{document}
